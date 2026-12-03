@@ -14,6 +14,9 @@ on:
   # https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/manually-running-a-workflow
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -26,15 +29,22 @@ jobs:
       USE_BAZEL_VERSION: ${{ matrix.bazel_version }}
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
 
       - name: Mount bazel cache
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/bazel
-          key: bazel-${{ matrix.bazel_version }}-${{ hashFiles('**/*.bazel*', '**/*.bzl') }}
+          # Key on the runner image's OS (e.g. ubuntu24, ubuntu26) so a cache
+          # built on one image is never restored onto another. The cached output
+          # base contains Bazel's auto-detected C++ toolchain, whose absolute
+          # compiler paths (e.g. /usr/lib/llvm-18/bin/clang) break when the
+          # runner moves to a new OS release (e.g. when `runs-on` is bumped).
+          key: bazel-${{ env.ImageOS }}-${{ matrix.bazel_version }}-${{ hashFiles('**/*.bazel*', '**/*.bzl') }}
           restore-keys: |
-            bazel-${{ matrix.bazel_version }}-
+            bazel-${{ env.ImageOS }}-${{ matrix.bazel_version }}-
 
       - name: Save start time
         run: echo "START_TIME=$(date +%s)" >> "$GITHUB_ENV"
@@ -53,7 +63,7 @@ jobs:
         run: rm -rf $(bazel info repository_cache)
 
       - name: Save bazel cache
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         # Only create a new cache entry if we're on the main branch or the build takes >5mins.
         #
         # NOTE: Even though `always()` evaluates to true, and `true && x == x`, the `always() &&`
@@ -63,4 +73,4 @@ jobs:
         if: always() && (github.ref_name == 'main' || env.duration > 300)
         with:
           path: "~/.cache/bazel"
-          key: bazel-${{ matrix.bazel_version }}-${{ hashFiles('**/*.bazel*', '**/*.bzl') }}-${{ github.run_id }}
+          key: bazel-${{ env.ImageOS }}-${{ matrix.bazel_version }}-${{ hashFiles('**/*.bazel*', '**/*.bzl') }}-${{ github.run_id }}
