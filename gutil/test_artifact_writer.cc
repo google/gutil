@@ -24,13 +24,14 @@ limitations under the License.
 #include <system_error>  // NOLINT: open source code
 #include <utility>
 
-#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "google/protobuf/io/zero_copy_stream_impl.h"
 #include "google/protobuf/message.h"
+#include "google/protobuf/text_format.h"
 #include "gtest/gtest.h"
 #include "gutil/proto.h"
 #include "gutil/status.h"
@@ -38,9 +39,8 @@ limitations under the License.
 namespace gutil {
 namespace {
 
-// Gets a Bazel artifact directory based on the currently running test if `path`
-// is empty. Otherwise, create a new subdirectory `path` under Bazel artifact
-// directory and returns the full path.
+// Computes the Bazel artifact directory path for the currently running test,
+// appending subdirectory `path` if non-empty. Does not create the directory.
 absl::StatusOr<std::string> ArtifactDirectory(absl::string_view path) {
   // Pick appropriate artifact directory using Bazel environment variables, see
   // https://docs.bazel.build/versions/main/test-encyclopedia.html#initial-conditions
@@ -62,15 +62,6 @@ absl::StatusOr<std::string> ArtifactDirectory(absl::string_view path) {
   if (!path.empty()) {
     absl::StrAppend(&dir, "/", path);
   }
-
-  // Ensure the directory exists.
-  std::error_code error;
-  std::filesystem::create_directories(dir, error);
-  if (error) {
-    return gutil::InternalErrorBuilder()
-           << "failed to create test artifact directory '" << dir
-           << "': " << error;
-  }
   return dir;
 }
 
@@ -83,49 +74,6 @@ std::pair<std::string_view, std::string_view> SplitPath(
   }
   return std::make_pair(path.substr(0, last_slash_pos),
                         path.substr(last_slash_pos + 1));
-}
-
-// Writes an artifact with `contents` to a `path` under an artifact directory
-// determined by the currently running test. The mode to write the contents
-// under is determined by `mode` supporting e.g. `std::ios_base::trunc` or
-// `std::ios_base::app`.
-// `open_file_by_filepath` is used to continue to use the same file descriptor,
-// instead of creating a new one, when appending.
-absl::Status WriteToTestArtifact(
-    absl::string_view path, absl::string_view contents,
-    std::ios_base::openmode mode,
-    absl::flat_hash_map<std::string, std::ofstream>& open_file_by_filepath) {
-  // Check if the filename contains any subdirectories.
-  auto [subdirectory, filename] = SplitPath(path);
-  ASSIGN_OR_RETURN(std::string directory, ArtifactDirectory(subdirectory));
-
-  std::string filepath = absl::StrCat(directory, "/", filename);
-  // Note that pointer-stability of values is not a concern here because the
-  // reference is local and nothing is added to the map while the reference is
-  // live.
-  std::ofstream& file = open_file_by_filepath[filepath];
-  if (file.is_open() && mode == std::ios_base::trunc) {
-    // If we have an open file descriptor and we want to truncate the file, then
-    // we close it and reopen it in truncation mode.
-    file.close();
-  }
-  // If the file is not open, then we just want to open it in the given mode.
-  if (!file.is_open()) {
-    file.open(filepath, mode);
-    // If the file is still not open, we have a problem.
-    if (!file.is_open()) {
-      return gutil::InternalErrorBuilder()
-             << "unable to open test artifact file: '" << filepath << "'";
-    }
-  }
-  file << contents;
-
-  // We flush the contents to persist them, but leave the file open so that we
-  // can continue to append to it.
-  file.flush();
-  if (file.good()) return absl::OkStatus();
-  return gutil::InternalErrorBuilder()
-         << "failed to store test artifact: '" << filepath << "'";
 }
 
 }  // namespace
@@ -144,17 +92,99 @@ absl::Status TestArtifactWriter::AppendToTestArtifact(
 
 // -- BazelTestArtifactWriter --------------------------------------------------
 
+absl::StatusOr<std::ofstream*> BazelTestArtifactWriter::OpenOrReuseArtifactFile(
+    absl::string_view path, std::ios_base::openmode mode) {
+  // Check if the filename contains any subdirectories.
+  auto [subdirectory, filename] = SplitPath(path);
+  ASSIGN_OR_RETURN(std::string directory, ArtifactDirectory(subdirectory));
+
+  std::string filepath = absl::StrCat(directory, "/", filename);
+  // Pointer stability is preserved because `write_mutex_` is held across the
+  // entire write so nothing is inserted into `open_file_by_filepath_` while the
+  // returned pointer is live.
+  std::ofstream& file = open_file_by_filepath_[filepath];
+  if (file.is_open() && mode == std::ios_base::trunc) {
+    // If we have an open file descriptor and we want to truncate the file, then
+    // we close it and reopen it in truncation mode.
+    file.close();
+  }
+  // If the file is not open, then we just want to open it in the given mode.
+  if (!file.is_open()) {
+    // Ensure the directory exists.
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    if (error) {
+      return gutil::InternalErrorBuilder()
+             << "failed to create test artifact directory '" << directory
+             << "': " << error;
+    }
+    file.open(filepath, mode);
+    // If the file is still not open, we have a problem.
+    if (!file.is_open()) {
+      return gutil::InternalErrorBuilder()
+             << "unable to open test artifact file: '" << filepath << "'";
+    }
+  }
+  return &file;
+}
+
+absl::Status BazelTestArtifactWriter::WriteToTestArtifact(
+    absl::string_view path, absl::string_view contents,
+    std::ios_base::openmode mode) {
+  ASSIGN_OR_RETURN(std::ofstream * file, OpenOrReuseArtifactFile(path, mode));
+  *file << contents;
+
+  // We flush the contents to persist them, but leave the file open so that we
+  // can continue to append to it.
+  file->flush();
+  if (file->good()) return absl::OkStatus();
+  return gutil::InternalErrorBuilder()
+         << "failed to store test artifact: '" << path << "'";
+}
+
+absl::Status BazelTestArtifactWriter::WriteProtoToTestArtifact(
+    absl::string_view path, const google::protobuf::Message& proto,
+    std::ios_base::openmode mode, bool append_trailing_newline) {
+  ASSIGN_OR_RETURN(std::ofstream * file, OpenOrReuseArtifactFile(path, mode));
+  // Scope `stream` so its destructor flushes the final buffered block before
+  // writing the trailing newline or calling `file->flush()`.
+  {
+    google::protobuf::io::OstreamOutputStream stream(file);
+    google::protobuf::TextFormat::Printer printer;
+    printer.SetExpandAny(true);
+    if (!printer.Print(proto, &stream)) {
+      return gutil::InternalErrorBuilder()
+             << "failed to print proto to test artifact: '" << path << "'";
+    }
+  }
+  if (append_trailing_newline) *file << "\n";
+  file->flush();
+  if (file->good()) return absl::OkStatus();
+  return gutil::InternalErrorBuilder()
+         << "failed to store test artifact: '" << path << "'";
+}
+
 absl::Status BazelTestArtifactWriter::StoreTestArtifact(
     absl::string_view filename, absl::string_view contents) {
   absl::MutexLock lock(this->write_mutex_);
-  return WriteToTestArtifact(filename, contents, std::ios_base::trunc,
-                             open_file_by_filepath_);
+  return WriteToTestArtifact(filename, contents, std::ios_base::trunc);
+}
+absl::Status BazelTestArtifactWriter::StoreTestArtifact(
+    absl::string_view filename, const google::protobuf::Message& proto) {
+  absl::MutexLock lock(this->write_mutex_);
+  return WriteProtoToTestArtifact(filename, proto, std::ios_base::trunc,
+                                  /*append_trailing_newline=*/false);
 }
 absl::Status BazelTestArtifactWriter::AppendToTestArtifact(
     absl::string_view filename, absl::string_view contents) {
   absl::MutexLock lock(this->write_mutex_);
-  return WriteToTestArtifact(filename, contents, std::ios_base::app,
-                             open_file_by_filepath_);
+  return WriteToTestArtifact(filename, contents, std::ios_base::app);
+}
+absl::Status BazelTestArtifactWriter::AppendToTestArtifact(
+    absl::string_view filename, const google::protobuf::Message& proto) {
+  absl::MutexLock lock(this->write_mutex_);
+  return WriteProtoToTestArtifact(filename, proto, std::ios_base::app,
+                                  /*append_trailing_newline=*/true);
 }
 
 }  // namespace gutil

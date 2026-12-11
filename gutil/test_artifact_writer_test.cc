@@ -16,6 +16,9 @@ limitations under the License.
 #include "gutil/test_artifact_writer.h"
 
 #include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
 #include <string>
 
 // Switching benchmark dependency to third_party seems to not output any
@@ -25,6 +28,7 @@ limitations under the License.
 #include "benchmark/benchmark.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "gutil/proto.h"
 #include "gutil/status_matchers.h"
 #include "gutil/test_artifact_writer_test.pb.h"
 
@@ -75,6 +79,32 @@ TEST(BazelTestArtifactWriterTest, AppendStoreAppendTestArtifact) {
   EXPECT_OK(artifact_writer.StoreTestArtifact(kTestArtifact, GetTestProto()));
   EXPECT_OK(
       artifact_writer.AppendToTestArtifact(kTestArtifact, GetTestProto()));
+}
+
+TEST(BazelTestArtifactWriterTest, StreamedProtoMatchesPrintTextProto) {
+  BazelTestArtifactWriter artifact_writer;
+  const ArtifactWriterTestMessage proto = GetTestProto();
+  ASSERT_THAT(artifact_writer.StoreTestArtifact("stored.txtpb", proto), IsOk());
+  ASSERT_THAT(artifact_writer.AppendToTestArtifact("appended.txtpb", proto),
+              IsOk());
+
+  const char* base_dir = std::getenv("TEST_UNDECLARED_OUTPUTS_DIR");
+  if (base_dir == nullptr) base_dir = std::getenv("TEST_TMPDIR");
+  ASSERT_NE(base_dir, nullptr);
+  const auto* test_info = testing::UnitTest::GetInstance()->current_test_info();
+  const std::string dir = absl::StrCat(
+      base_dir, "/", test_info->test_case_name(), "/", test_info->name());
+
+  auto read_file = [](const std::string& path) {
+    std::ifstream in(path);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+  };
+  EXPECT_EQ(read_file(absl::StrCat(dir, "/stored.txtpb")),
+            PrintTextProto(proto));
+  EXPECT_EQ(read_file(absl::StrCat(dir, "/appended.txtpb")),
+            absl::StrCat(PrintTextProto(proto), "\n"));
 }
 
 // -- Benchmarks ---------------------------------------------------------------

@@ -18,11 +18,13 @@
 #define GUTIL_GUTIL_TEST_WRITER_H_
 
 #include <fstream>
+#include <ios>
 #include <string>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "google/protobuf/message.h"
@@ -38,15 +40,15 @@ class TestArtifactWriter {
   // existing files.
   virtual absl::Status StoreTestArtifact(absl::string_view filename,
                                          absl::string_view contents) = 0;
-  absl::Status StoreTestArtifact(absl::string_view filename,
-                                 const google::protobuf::Message& proto);
+  virtual absl::Status StoreTestArtifact(
+      absl::string_view filename, const google::protobuf::Message& proto);
 
   // Appends contents to an existing test artifact with the specified filename.
   // Creates a new file if it doesn't exist.
   virtual absl::Status AppendToTestArtifact(absl::string_view filename,
                                             absl::string_view contents) = 0;
-  absl::Status AppendToTestArtifact(absl::string_view filename,
-                                    const google::protobuf::Message& proto);
+  virtual absl::Status AppendToTestArtifact(
+      absl::string_view filename, const google::protobuf::Message& proto);
 };
 
 // A thread-safe class for storing test artifacts.
@@ -63,22 +65,46 @@ class BazelTestArtifactWriter : public TestArtifactWriter {
   absl::Status StoreTestArtifact(absl::string_view filename,
                                  absl::string_view contents)
       ABSL_LOCKS_EXCLUDED(write_mutex_) override;
-  using TestArtifactWriter::StoreTestArtifact;  // Inherit second overload.
+  absl::Status StoreTestArtifact(absl::string_view filename,
+                                 const google::protobuf::Message& proto)
+      ABSL_LOCKS_EXCLUDED(write_mutex_) override;
 
   // Appends contents to an existing test artifact with the specified filename.
   // Creates a new file if it doesn't exist.
   absl::Status AppendToTestArtifact(absl::string_view filename,
                                     absl::string_view contents)
       ABSL_LOCKS_EXCLUDED(write_mutex_) override;
-  using TestArtifactWriter::AppendToTestArtifact;  // Inherit second overload.
+  absl::Status AppendToTestArtifact(absl::string_view filename,
+                                    const google::protobuf::Message& proto)
+      ABSL_LOCKS_EXCLUDED(write_mutex_) override;
 
  private:
+  // Returns the cached open stream for `path`, creating parent directories and
+  // opening (or reopening on `std::ios_base::trunc`) the file as needed.
+  absl::StatusOr<std::ofstream*> OpenOrReuseArtifactFile(
+      absl::string_view path, std::ios_base::openmode mode)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(write_mutex_);
+  // Writes `contents` to `path` under `mode` and flushes without closing the
+  // cached stream.
+  absl::Status WriteToTestArtifact(absl::string_view path,
+                                   absl::string_view contents,
+                                   std::ios_base::openmode mode)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(write_mutex_);
+  // Streams `proto` in textproto format (matching `PrintTextProto`) directly to
+  // `path` without materializing the full serialized string in memory.
+  absl::Status WriteProtoToTestArtifact(absl::string_view path,
+                                        const google::protobuf::Message& proto,
+                                        std::ios_base::openmode mode,
+                                        bool append_trailing_newline)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(write_mutex_);
+
+  // The mutex is used to ensure that writes to disk are sequential.
+  absl::Mutex write_mutex_;
   // Open files are cached to avoid closing them after every append. On certain
   // file systems (e.g. b/111316875) closing files is abnormally slow and this
   // avoids it. However, this approach should also generally be faster.
-  absl::flat_hash_map<std::string, std::ofstream> open_file_by_filepath_;
-  // The mutex is used to ensure that writes to disk are sequential.
-  absl::Mutex write_mutex_;
+  absl::flat_hash_map<std::string, std::ofstream> open_file_by_filepath_
+      ABSL_GUARDED_BY(write_mutex_);
 };
 
 }  // namespace gutil

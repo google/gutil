@@ -338,6 +338,7 @@ cc_test(
     name = "test_artifact_writer_test",
     srcs = ["test_artifact_writer_test.cc"],
     deps = [
+        ":proto",
         ":status_matchers",
         ":test_artifact_writer",
         ":test_artifact_writer_test_cc_proto",
